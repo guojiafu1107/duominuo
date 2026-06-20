@@ -1,0 +1,311 @@
+# 多米诺骨牌 WEB 游戏 —— 纯前端技术开发文档
+
+**版本**：1.0  
+**日期**：2026-06-20  
+**目标平台**：现代浏览器（Chrome 90+、Firefox 88+、Safari 14+），支持桌面与移动端
+
+---
+
+## 1. 项目概述
+
+一款基于物理模拟的沙盒/解谜多米诺骨牌游戏。玩家在画布上自由放置骨牌、斜坡、小球等机关，通过一次推动触发连锁反应。核心体验为视觉满足与解压，包含沙盒创造模式与预设解谜关卡模式。项目完全运行于浏览器端，无需后端服务，所有状态与关卡数据均本地处理，通过前端编码技术实现布局分享。
+
+## 2. 技术选型
+
+| 领域     | 技术方案                                      | 选型理由                                                                                   |
+| -------- | --------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| 渲染引擎 | PixiJS 7                                      | 2D WebGL 渲染，高性能精灵批处理，内置粒子、滤镜支持，适合大量骨牌绘制                     |
+| 物理引擎 | Matter.js                                     | 轻量级 2D 物理引擎，API 友好，内置碰撞体、约束、复合物体，支持睡眠/唤醒，满足连锁需求    |
+| UI 框架  | React 18 + TypeScript                         | 组件化构建工具栏、属性面板、弹窗等 UI 层，类型安全，生态丰富                             |
+| 状态管理 | Zustand                                       | 轻量、无模板代码，支持订阅、不可变更新，易于与物理世界数据解耦，方便实现撤销/重做历史栈 |
+| 音频     | Howler.js                                     | 跨浏览器音频控制，支持音效池、空间音频（2D 可忽略）                                      |
+| 工具库   | Immutable.js (Immer) / lodash-es              | 简化不可变更新，处理深拷贝与数组操作                                                      |
+| 构建工具 | Vite                                          | 快速冷启动、ESM 原生开发、高效打包，配合 React 插件                                      |
+| 测试     | Vitest + React Testing Library                | 单元与组件测试；物理逻辑可通过 Mock Matter.js 测试                                       |
+| 部署     | 静态站点（Vercel / Netlify / GitHub Pages）   | 纯前端项目，零服务器依赖                                                                  |
+
+## 3. 系统架构
+
+采用 **UI 层 - 逻辑层 - 引擎层** 三层架构，通过状态管理解耦。
+
+```
+┌─────────────────────────────────────────────────────┐
+│                    UI Layer                          │
+│  React Components: Toolbar, Canvas, PropertyPanel   │
+│                 Zustand Store                       │
+└────────────────────┬────────────────────────────────┘
+                     │ dispatch / subscribe
+┌────────────────────┴────────────────────────────────┐
+│                 Game Logic Layer                     │
+│  DominoManager, MechanismFactory, LevelLoader       │
+│  ShareCodec, UndoRedoManager, CameraController      │
+└────────────────────┬────────────────────────────────┘
+                     │ create / update / query
+┌────────────────────┴────────────────────────────────┐
+│                 Engine Adapter Layer                 │
+│  PhysicsWorld (Matter.js wrapper)                    │
+│  Renderer (PixiJS wrapper)                           │
+│  AudioManager (Howler wrapper)                       │
+└─────────────────────────────────────────────────────┘
+```
+
+**数据流方向**：
+1. 用户操作 → UI 事件 → 更新 Zustand store 中的逻辑数据（骨牌列表、位置等）。
+2. Store 变化 → Game Logic 层根据数据创建/更新物理世界实体与渲染精灵。
+3. 物理引擎每帧 `update` → 同步位置/角度回渲染层，同时触发连锁检测事件，写入 Store（连锁计数、是否中断）。
+4. Store 的连锁状态变化 → UI 播放特效、更新进度条。
+
+## 4. 核心模块详细设计
+
+### 4.1 物理世界封装 (`PhysicsWorld.ts`)
+
+**职责**：管理 Matter.js 引擎实例，提供实体创建、销毁、查询、步进接口。
+
+```typescript
+class PhysicsWorld {
+  engine: Matter.Engine;
+  runner: Matter.Runner;
+
+  init(canvasWidth, canvasHeight) { /* 创建引擎、重力设置、碰撞检测 */ }
+  
+  createDomino(position, angle, size, options): Body { /* 创建矩形刚体，摩擦/密度设置 */ }
+  
+  createStaticBody(vertices, options): Body { /* 创建静态地形/斜坡 */ }
+  
+  createConstraint(bodyA, bodyB, options): Constraint { /* 关节、绳子 */ }
+  
+  step(delta) { /* 驱动引擎步进 */ }
+  
+  setGravity(scale) { /* 动态调节重力 */ }
+  
+  destroyBody(body) { }
+  
+  clearWorld() { /* 移除所有物体 */ }
+}
+```
+
+**关键物理参数**（可调节）：
+- 骨牌尺寸：宽 10px、高 45px、厚 2px（视觉上厚度通过宽度表现，物理体为窄矩形）。
+- 密度：0.002，摩擦力：0.3，恢复系数：0.2。
+- 静态地板：位于画布底部，长度无限延伸，摩擦力 1。
+
+**休眠策略**：骨牌初始设为 `isStatic: true`，接到推倒信号后，第一块牌设为动态并施加角冲量。后续被碰撞的骨牌自动唤醒。
+
+### 4.2 骨牌实体类 (`DominoEntity.ts`)
+
+封装一个骨牌的逻辑描述与对应的物理体、精灵引用。
+
+```typescript
+interface DominoData {
+  id: string;
+  x: number;
+  y: number;
+  angle: number;        // 弧度，0表示直立
+  type: 'normal' | 'giant' | 'bouncy' | 'bomb' | 'teleport';
+  color: string;
+  isFallen: boolean;
+}
+
+class DominoEntity {
+  data: DominoData;
+  physicsBody: Matter.Body;
+  sprite: PIXI.Sprite;
+
+  constructor(data, world, renderer) {
+    // 创建物理体和精灵，建立关联
+  }
+
+  update() {
+    // 同步物理体位置/角度到精灵
+    // 检测是否倒下（角度超过阈值），标记 data.isFallen，触发全局事件
+  }
+
+  destroy() {
+    // 移除物理体和精灵
+  }
+}
+```
+
+### 4.3 机关工厂 (`MechanismFactory.ts`)
+
+提供可复用的机关生成函数，返回物理物体和可能的约束。
+
+- `createRamp(x, y, width, height, angle)`: 静态多边形刚体。
+- `createBall(x, y, radius, velocity)`: 圆形动态刚体。
+- `createLever(pivot, beamLength)`: 三角形支点（静态）+ 横杆（动态）+ 旋转关节。
+- `createFan(x, y, strength)`: 非物理对象，在 `afterUpdate` 中施加区域力给重叠物体。
+
+### 4.4 状态管理与 Store (`useGameStore.ts`)
+
+使用 Zustand，结合 immer 中间件简化不可变更新。
+
+**核心状态**：
+```typescript
+interface GameState {
+  // 工具与模式
+  currentTool: 'select' | 'domino' | 'ramp' | 'ball' | 'eraser';
+  currentDominoType: DominoType;
+  gravityScale: number;
+  
+  // 世界实体
+  entities: DominoData[];       // 仅逻辑数据，物理对象由 Logic 层维护
+  mechanisms: MechanismData[];  // 机关数据
+  
+  // 连锁状态
+  isChainActive: boolean;
+  chainCount: number;
+  totalDominoes: number;
+  
+  // 历史与分享
+  history: HistoryEntry[];
+  historyIndex: number;
+  
+  // UI
+  showGrid: boolean;
+  zoom: number;
+  cameraPosition: { x: number; y: number };
+}
+```
+
+**核心 Actions**：
+- `placeDomino(x, y, angle)`: 添加骨牌数据，调用物理世界创建。
+- `removeEntity(id)`: 删除逻辑数据与物理体。
+- `triggerChain(startId)`: 找到第一块骨牌，设置 `isStatic=false`，施加角速度。
+- `resetAll()`: 清空世界，根据 entities 数据重新创建所有物理体（恢复站立）。
+- `undo()` / `redo()`: 基于历史快照恢复状态。
+
+**历史快照实现**：采用命令模式与状态全量快照结合。每次操作（放置、删除、移动）记录当前 `entities` 的深拷贝，并存入 `history` 栈。历史深度限制为 50 步。
+
+### 4.5 渲染器适配 (`RendererAdapter.ts`)
+
+封装 PixiJS Application，提供精灵创建、图层管理、相机控制。
+
+- **图层顺序**：背景层 → 机关层 → 骨牌层 → 前景特效层。
+- **相机**：通过修改 `PIXI.Container` 的 `pivot` 和 `scale` 实现平移与缩放。监听鼠标滚轮/双指手势。
+- **高性能绘制**：使用 `PIXI.ParticleContainer` 容纳普通骨牌精灵，设置最大 10000 个，支持动态位置。精灵纹理使用 Atlas 合并，减少绘制调用。
+- **特效**：连锁达成时生成粒子（`PIXI.ParticleContainer` + 简易粒子系统），或使用 `@pixi/particle-emitter`。
+
+### 4.6 分享码编解码 (`shareCodec.ts`)
+
+纯前端实现布局的压缩与还原，无需后端。
+
+**编码流程**：
+1. 将当前 `entities` 数组序列化为精简 JSON 对象（去除不必要字段，如 id 使用自增整数、坐标量化为整数）。
+2. 将 JSON 转换为二进制 buffer（使用 `TextEncoder`）。
+3. 使用 `pako` 库进行 deflate 压缩。
+4. 转为 base64 字符串，并替换 `+/=` 为 `-_.` 使其 URL 安全。
+5. 附加版本号前缀：`v1_xxxxxx`。
+
+**解码**：反向操作。生成的分享字符串可用于 URL 参数 `?share=v1_...`，或在输入框中粘贴。
+
+**分享方式**：
+- 点击“复制分享链接”按钮，生成完整短链接（仅包含分享参数，站点本身静态）。
+- 支持读取 URL 参数，自动加载布局。
+
+### 4.7 画布交互系统 (`CanvasController.ts`)
+
+处理鼠标/触摸事件，转换为工具动作。
+
+- **放置工具**：`pointerdown` → 跟随移动显示半透明预览，`pointerup` 时调用 `placeDomino`。
+- **吸附逻辑**：实时计算鼠标位置最近的有效吸附点（网格交点、相邻骨牌的理想间距位置），视觉提示。
+- **选择/移动**：检测点击是否命中骨牌，拖动修改位置（物理体同步移动）。
+- **缩放/平移**：使用 `pointermove` 双指或 Ctrl+滚轮，更新 Store 中 camera 状态，渲染层响应。
+- **移动端**：单指拖拽放置、双指缩放平移、长按骨牌弹出操作菜单。
+
+### 4.8 音频管理器 (`AudioManager.ts`)
+
+基于 Howler.js 封装，预加载音效精灵，支持音调变化。
+
+- 骨牌碰撞音：根据相对速度动态选择 3-4 个样本，音高随速度变化。
+- 连锁完成音：渐强和弦音，一次性播放。
+- 背景音乐：循环轻电子，可静音。
+- 中断音：短促“嘟”声。
+
+## 5. 核心算法与逻辑流程
+
+### 5.1 连锁检测与中断判定
+
+物理引擎每帧更新后遍历所有骨牌实体：
+
+1. 若 `body.angularSpeed > 0.05` 且 `entity.data.isFallen === false`，标记为 `isFallen = true`，`chainCount++`。
+2. 记录倒下时间戳。如果 `Date.now() - lastFallTime > 1500ms`（1.5 秒无新倒下），则认为连锁结束。
+3. 连锁结束时，比较 `chainCount` 与 `totalDominoes`，若相等则完美连锁，触发胜利特效；否则显示中断位置高亮，并提供“快照回退”选项。
+
+### 5.2 骨牌刷路径生成
+
+用户画曲线时，记录鼠标路径点，使用 Catmull-Rom 曲线插值采样，按骨牌间距铺放点。每个点放置一块骨牌，并使其法线方向朝向路径前进方向（保持直立且面向下一块）。
+
+### 5.3 低重力/高重力环境模拟
+
+修改 `PhysicsWorld` 中的 `engine.gravity.y` 值。同时调整骨牌的角速度阻尼、摩擦等参数，保持视觉合理。重力滑块映射区间：0.2 ~ 2.0 倍标准重力（9.8 m/s²）。
+
+## 6. 性能优化策略
+
+- **对象池**：物理体与精灵不再频繁创建销毁，而是回收重用。Matter.js 内部 `Body` 可设为 `isSleeping` 重复利用。
+- **视锥剔除**：仅渲染视口内的骨牌精灵。PixiJS 可手动设置 `visible` 属性或利用插件。
+- **批量更新**：每帧同步位置时，遍历所有活跃精灵并一次性更新变换（`sprite.x = body.position.x`...），避免中间渲染。
+- **物理子步**：Matter.js 默认 60Hz，若出现穿透可提高到 120Hz，但限制同屏骨牌数量（沙盒模式上限 1000 块，超出提醒）。
+- **纹理合图**：将不同颜色骨牌通过着色方式实现（提供灰度纹理 + tint），减少纹理切换。
+- **调试信息关闭**：生产构建移除 Matter.js 的 `Matter.Render` 调试画布。
+
+## 7. 测试策略
+
+- **单元测试**：物理工具函数、编解码、历史栈逻辑（使用 Vitest，不依赖浏览器 DOM）。
+- **组件测试**：使用 React Testing Library 测试工具栏按钮状态、属性面板交互。
+- **集成测试**：模拟用户放置骨牌→推倒→重置流程，验证 Store 状态与物理世界对象数量一致。
+- **性能测试**：利用 Chrome DevTools Performance 监控 500 块骨牌倒下时的 FPS，确保不低于 30fps。
+
+## 8. 构建与部署
+
+### 项目结构
+```
+project/
+├── public/              # 静态资源（图标、音效文件）
+├── src/
+│   ├── components/      # React UI 组件
+│   ├── engine/          # 物理、渲染、音频封装
+│   ├── store/           # Zustand store 与 slices
+│   ├── logic/           # 游戏逻辑（DominoManager 等）
+│   ├── utils/           # 工具函数（编解码、吸附）
+│   └── assets/          # 精灵图、字体
+├── index.html
+├── vite.config.ts
+└── package.json
+```
+
+### 构建命令
+```bash
+npm run dev         # 开发模式
+npm run build       # 生产构建，输出到 dist/
+npm run preview     # 预览构建结果
+npm test            # 运行测试
+```
+
+部署时将 `dist` 目录上传至静态托管服务。由于无后端，路由配置 SPA 回退到 `index.html`。
+
+## 9. 风险与注意事项
+
+- **Matter.js 的堆叠稳定性**：密集骨牌在静止时可能出现微小抖动，需设置 `body.isStatic = true` 初始静态，并在重力变化后让引擎迭代稳定再动态化。
+- **移动端性能**：限制同屏骨牌数，优化精灵数量，使用更低的物理子步。
+- **分享码长度**：复杂布局可能导致 Base64 字符串过长，可设定上限（如 300 块骨牌），超出提示无法分享，或采用分段短链接+LocalStorage 中转（可利用浏览器 Clipboard API 直接复制大文本，解码时从剪贴板读取）。
+- **碰撞过滤**：骨牌之间设置特定碰撞分组，避免机关（如斜坡）与骨牌不必要的碰撞计算，使用 `collisionFilter`。
+
+---
+
+## 10. 开发路线图
+
+**第一阶段（核心原型）**：
+- 搭建项目，集成 Matter.js + PixiJS
+- 实现单块骨牌放置、推倒、连锁倒塌检测
+- 基础画布缩放平移
+
+**第二阶段（完善沙盒）**：
+- 多种骨牌与机关
+- 历史撤销/重做、重置
+- 重力调节、网格辅助
+
+**第三阶段（解谜模式与分享）**：
+- 关卡编辑与加载
+- 分享码编解码、UI 面板
+- 音效与粒子特效
+
